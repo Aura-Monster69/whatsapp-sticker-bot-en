@@ -1,6 +1,6 @@
 # 🤖 WhatsApp Sticker Bot (`dcss-stickers`)
 
-Converts any **image**, **short video**, **GIF**, or **X (Twitter) link** sent to a WhatsApp group into a **sticker** (preserving its original aspect ratio with transparent borders).
+Converts any **image**, **short video**, **GIF**, **X (Twitter) link**, or **direct/hosted media link** (Giphy, Tenor, Imgur, direct `.gif`/`.png`/`.jpg`/`.mp4`/`.webp`, etc.) sent to a WhatsApp group into a **sticker** (preserving its original aspect ratio with transparent borders).
 
 ---
 
@@ -157,6 +157,7 @@ Send any of the following to your authorized group:
 - 🖼️ **A photo or image** → returns a static sticker.
 - 🎞️ **A GIF or short video** (max 8 seconds) → returns an animated sticker.
 - 🐦 **An X / Twitter link** (containing a photo, GIF, or video) → downloads and converts it into a sticker.
+- 🔗 **Another media link** (direct `.gif`/`.png`/`.jpg`/`.webp`/`.mp4` URLs, Giphy, Tenor, Imgur, or short-form video links) → downloads and converts it into a sticker.
 
 The bot reacts to your message with emojis to indicate status:
 - `⏳` Processing...

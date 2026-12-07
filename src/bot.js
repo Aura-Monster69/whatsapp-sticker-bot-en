@@ -12,6 +12,11 @@ import { fileURLToPath } from 'node:url';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import { config } from './config.js';
+import {
+  extractMediaUrlCandidate,
+  fetchMediaFromUrl,
+  probeAndFetchMediaFromUrls,
+} from './mediaUrlExtractor.js';
 import { convertToSticker } from './stickerConverter.js';
 import { extractXStatusUrl, fetchMediaFromX } from './xExtractor.js';
 
@@ -190,11 +195,82 @@ async function react(sock, jid, key, emoji) {
 }
 
 /**
+ * Convert extracted media items into stickers and send them in chat.
+ * @param {ReturnType<typeof makeWASocket>} sock
+ * @param {string} remoteJid
+ * @param {import('@whiskeysockets/baileys').proto.IWebMessageInfo} msg
+ * @param {Array<{ kind: 'image' | 'video', buffer: Buffer, ext: string }>} items
+ * @param {typeof convertToSticker} convertFn
+ */
+async function convertAndSendItems(sock, remoteJid, msg, items, convertFn) {
+  if (!items || items.length === 0) {
+    throw new Error('No convertible media found at that link.');
+  }
+  for (const item of items) {
+    const sticker = await convertFn(item.buffer, {
+      isAnimated: item.kind === 'video',
+      ext: item.ext,
+      packName: config.packName,
+      author: config.author,
+      maxVideoSeconds: config.maxVideoSeconds,
+      videoSpeed: config.videoSpeed,
+    });
+    try {
+      await sock.sendMessage(remoteJid, { sticker }, { quoted: msg });
+    } catch {
+      await sock.sendMessage(remoteJid, { sticker });
+    }
+  }
+}
+
+/**
+ * Check whether a message quotes another convertible media message.
+ * @param {import('@whiskeysockets/baileys').proto.IMessage} content
+ * @param {string} remoteJid
+ */
+function resolveQuotedMedia(content, remoteJid) {
+  const quoted = content.extendedTextMessage?.contextInfo?.quotedMessage;
+  if (!quoted) return null;
+  const quotedContent = unwrapMessage(quoted);
+  if (!quotedContent) return null;
+  const quotedSpec = detectMediaInput(quotedContent, '');
+  if (!quotedSpec) return null;
+  return {
+    mediaSpec: quotedSpec,
+    mediaMsg: {
+      key: {
+        remoteJid,
+        id: content.extendedTextMessage?.contextInfo?.stanzaId,
+        participant: content.extendedTextMessage?.contextInfo?.participant,
+      },
+      message: quoted,
+    },
+  };
+}
+
+/**
  * Process a single incoming WhatsApp message.
  * @param {ReturnType<typeof makeWASocket>} sock
  * @param {import('@whiskeysockets/baileys').proto.IWebMessageInfo} msg
+ * @param {{
+ *   fetchX?: typeof fetchMediaFromX,
+ *   fetchUrl?: typeof fetchMediaFromUrl,
+ *   probeUrls?: typeof probeAndFetchMediaFromUrls,
+ *   convert?: typeof convertToSticker,
+ *   downloadMedia?: typeof downloadMediaMessage,
+ *   isAuthorized?: (sock: ReturnType<typeof makeWASocket>, jid: string) => Promise<boolean> | boolean,
+ * }} [deps]
  */
-async function handleMessage(sock, msg) {
+export async function handleMessage(sock, msg, deps = {}) {
+  const {
+    fetchX = fetchMediaFromX,
+    fetchUrl = fetchMediaFromUrl,
+    probeUrls = probeAndFetchMediaFromUrls,
+    convert = convertToSticker,
+    downloadMedia = downloadMediaMessage,
+    isAuthorized = isAuthorizedChat,
+  } = deps;
+
   const remoteJid = msg.key?.remoteJid;
   if (!remoteJid || remoteJid === 'status@broadcast') return;
 
@@ -233,7 +309,7 @@ async function handleMessage(sock, msg) {
     return;
   }
 
-  const authorized = await isAuthorizedChat(sock, remoteJid);
+  const authorized = await isAuthorized(sock, remoteJid);
   if (!authorized) {
     const subject = normalizedJid.endsWith('@g.us')
       ? await getGroupSubject(sock, normalizedJid)
@@ -250,59 +326,65 @@ async function handleMessage(sock, msg) {
 
   // If direct message has no convertible media, check if it quotes a media message
   if (!mediaSpec) {
-    const quoted = content.extendedTextMessage?.contextInfo?.quotedMessage;
-    if (quoted) {
-      const quotedContent = unwrapMessage(quoted);
-      if (quotedContent) {
-        const quotedSpec = detectMediaInput(quotedContent, text);
-        if (quotedSpec) {
-          mediaSpec = quotedSpec;
-          mediaMsg = {
-            key: {
-              remoteJid,
-              id: content.extendedTextMessage?.contextInfo?.stanzaId,
-              participant: content.extendedTextMessage?.contextInfo?.participant,
-            },
-            message: quoted,
-          };
-        }
-      }
+    const quotedResolved = resolveQuotedMedia(content, remoteJid);
+    if (quotedResolved) {
+      mediaSpec = quotedResolved.mediaSpec;
+      mediaMsg = quotedResolved.mediaMsg;
     }
   }
 
   if (!mediaSpec) return;
 
-  console.log(`[StickerBot] Processing sticker (${mediaSpec.type}) for ${normalizedJid}...`);
-  await react(sock, remoteJid, msg.key, '⏳');
+  let reactedPending = false;
+  const markPending = async () => {
+    if (reactedPending) return;
+    reactedPending = true;
+    await react(sock, remoteJid, msg.key, '⏳');
+  };
 
   try {
+    if (mediaSpec.type === 'media-url' && !mediaSpec.confident) {
+      const items = await probeUrls(mediaSpec.urls, {
+        ytdlpPath: config.ytdlpPath,
+        onMatch: async () => {
+          console.log(`[StickerBot] Processing sticker (media-url) for ${normalizedJid}...`);
+          await markPending();
+        },
+      });
+      if (items) {
+        await convertAndSendItems(sock, remoteJid, msg, items, convert);
+        await react(sock, remoteJid, msg.key, '✅');
+        return;
+      }
+
+      // Non-media link in text; still check if the message quoted convertible media
+      const quotedResolved = resolveQuotedMedia(content, remoteJid);
+      if (!quotedResolved) return;
+      mediaSpec = quotedResolved.mediaSpec;
+      mediaMsg = quotedResolved.mediaMsg;
+    }
+
+    console.log(`[StickerBot] Processing sticker (${mediaSpec.type}) for ${normalizedJid}...`);
+    await markPending();
+
     if (mediaSpec.type === 'x-url') {
-      const items = await fetchMediaFromX(mediaSpec.url || mediaSpec.text, {
+      const items = await fetchX(mediaSpec.url || mediaSpec.text, {
         ytdlpPath: config.ytdlpPath,
       });
-      for (const item of items) {
-        const sticker = await convertToSticker(item.buffer, {
-          isAnimated: item.kind === 'video',
-          ext: item.ext,
-          packName: config.packName,
-          author: config.author,
-          maxVideoSeconds: config.maxVideoSeconds,
-          videoSpeed: config.videoSpeed,
-        });
-        try {
-          await sock.sendMessage(remoteJid, { sticker }, { quoted: msg });
-        } catch {
-          await sock.sendMessage(remoteJid, { sticker });
-        }
-      }
+      await convertAndSendItems(sock, remoteJid, msg, items, convert);
+    } else if (mediaSpec.type === 'media-url') {
+      const items = await fetchUrl(mediaSpec.url, {
+        ytdlpPath: config.ytdlpPath,
+      });
+      await convertAndSendItems(sock, remoteJid, msg, items, convert);
     } else {
-      const buffer = await downloadMediaMessage(
+      const buffer = await downloadMedia(
         mediaMsg,
         'buffer',
         {},
         { logger, reuploadRequest: sock.updateMediaMessage },
       );
-      const sticker = await convertToSticker(buffer, {
+      const sticker = await convert(buffer, {
         isAnimated: mediaSpec.isAnimated,
         ext: mediaSpec.ext,
         packName: config.packName,
@@ -330,11 +412,11 @@ async function handleMessage(sock, msg) {
 }
 
 /**
- * Determine whether an incoming message contains convertible media or an X link.
+ * Determine whether an incoming message contains convertible media, an X link, or another media URL.
  * @param {import('@whiskeysockets/baileys').proto.IMessage} content
  * @param {string} text
  */
-function detectMediaInput(content, text) {
+export function detectMediaInput(content, text) {
   if (content.imageMessage) {
     return { type: 'media', isAnimated: false, ext: 'jpg' };
   }
@@ -354,6 +436,15 @@ function detectMediaInput(content, text) {
   const xMatch = extractXStatusUrl(text);
   if (xMatch) {
     return { type: 'x-url', url: xMatch.url, text };
+  }
+  const mediaUrlMatch = extractMediaUrlCandidate(text);
+  if (mediaUrlMatch) {
+    return {
+      type: 'media-url',
+      url: mediaUrlMatch.url,
+      urls: mediaUrlMatch.urls,
+      confident: mediaUrlMatch.confident,
+    };
   }
   return null;
 }
@@ -379,6 +470,7 @@ export async function startBot(options = {}) {
     createSocket = makeWASocket,
     useAuthState = useMultiFileAuthState,
     fetchVersion = fetchLatestBaileysVersion,
+    messageDeps,
   } = options;
 
   startPromise = (async () => {
@@ -550,7 +642,7 @@ export async function startBot(options = {}) {
 
       for (const msg of messages) {
         if (shuttingDown) break;
-        const task = handleMessage(sock, msg);
+        const task = handleMessage(sock, msg, messageDeps);
         pendingMessages.add(task);
         try {
           await task;
