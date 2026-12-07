@@ -6,6 +6,7 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
+    "clean-auth": "node scripts/clean-auth.mjs",
     "test": "node --test test/*.test.js",
     "postinstall": "node scripts/patch-baileys-lid.mjs"
   },

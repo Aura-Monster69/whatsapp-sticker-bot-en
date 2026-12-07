@@ -7,6 +7,8 @@ import makeWASocket, {
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 import { rename } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import { config } from './config.js';
@@ -20,10 +22,44 @@ const groupSubjectCache = new Map();
 // the same Signal ratchets and corrupt each other's sessions.
 let activeSocket = null;
 let reconnectTimer = null;
-let startInProgress = false;
+let authResetTimer = null;
+let startPromise = null;
+let stopPromise = null;
 let authResetInProgress = false;
+let shuttingDown = false;
 
-const AUTH_DIR = 'auth_info';
+const pendingMessages = new Set();
+const pendingAuthWrites = new Set();
+
+const PROJECT_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+);
+export const AUTH_DIR = path.join(PROJECT_ROOT, 'auth_info');
+
+function trackAuthWrite(promise) {
+  const tracked = Promise.resolve(promise);
+  pendingAuthWrites.add(tracked);
+  const cleanup = () => {
+    pendingAuthWrites.delete(tracked);
+  };
+  tracked.then(cleanup, cleanup);
+  return tracked;
+}
+
+async function waitWithTimeout(promise, timeoutMs) {
+  if (timeoutMs <= 0) return;
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * WhatsApp only sends a pairing QR when creds.me is empty. After the device is
@@ -31,12 +67,12 @@ const AUTH_DIR = 'auth_info';
  * so Baileys keeps logging in with it, gets a 401, and never generates a QR.
  * Move the stale auth folder aside so the next start begins a fresh pairing.
  */
-async function resetAuthState() {
-  const backup = `${AUTH_DIR}.logged-out-${new Date()
+async function resetAuthState(authDir = AUTH_DIR) {
+  const backup = `${authDir}.logged-out-${new Date()
     .toISOString()
     .replace(/[:.]/g, '-')}`;
   try {
-    await rename(AUTH_DIR, backup);
+    await rename(authDir, backup);
     console.log(`[StickerBot] Moved stale auth state to ${backup}`);
   } catch (err) {
     if (err.code === 'ENOENT') return;
@@ -324,26 +360,64 @@ function detectMediaInput(content, text) {
 
 /**
  * Start the WhatsApp socket client with auto-reconnect.
+ * @param {{
+ *   authDir?: string,
+ *   createSocket?: typeof makeWASocket,
+ *   useAuthState?: typeof useMultiFileAuthState,
+ *   fetchVersion?: typeof fetchLatestBaileysVersion,
+ * }} [options]
  */
-export async function startBot() {
-  if (startInProgress) return;
-  startInProgress = true;
+export async function startBot(options = {}) {
+  if (stopPromise) {
+    await stopPromise;
+  }
+  if (startPromise) return startPromise;
 
-  try {
+  shuttingDown = false;
+  const {
+    authDir = AUTH_DIR,
+    createSocket = makeWASocket,
+    useAuthState = useMultiFileAuthState,
+    fetchVersion = fetchLatestBaileysVersion,
+  } = options;
+
+  startPromise = (async () => {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
 
-    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-    const { version } = await fetchLatestBaileysVersion();
+    const { state, saveCreds } = await useAuthState(authDir);
+    if (shuttingDown) return;
 
-    const sock = makeWASocket({
+    const { version } = await fetchVersion();
+    if (shuttingDown) return;
+
+    const trackedSaveCreds = () =>
+      trackAuthWrite(Promise.resolve().then(() => saveCreds())).catch(
+        (err) => {
+          console.error('[StickerBot] Failed to save credentials:', err);
+        },
+      );
+
+    const trackedKeys = {
+      get: (type, ids) => state.keys.get(type, ids),
+      set: (data) =>
+        trackAuthWrite(Promise.resolve().then(() => state.keys.set(data))),
+      ...(typeof state.keys.clear === 'function'
+        ? {
+            clear: () =>
+              trackAuthWrite(Promise.resolve().then(() => state.keys.clear())),
+          }
+        : {}),
+    };
+
+    const sock = createSocket({
       version,
       logger,
       auth: {
         creds: state.creds,
-        keys: makeCacheableSignalKeyStore(state.keys, logger),
+        keys: makeCacheableSignalKeyStore(trackedKeys, logger),
       },
       printQRInTerminal: false,
       fireInitQueries: false,
@@ -351,12 +425,24 @@ export async function startBot() {
       shouldSyncHistoryMessage: () => false,
       markOnlineOnConnect: false,
     });
+    if (shuttingDown) {
+      try {
+        sock.end(undefined);
+      } catch {
+        // Ignore errors when aborting startup socket
+      }
+      return;
+    }
     activeSocket = sock;
 
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', () => {
+      trackedSaveCreds();
+    });
 
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
+      if (shuttingDown) return;
+
       if (qr) {
         botState.qr = qr;
         botState.status = 'waiting_for_qr';
@@ -372,6 +458,7 @@ export async function startBot() {
         );
 
         if (activeSocket === sock) activeSocket = null;
+        if (shuttingDown) return;
 
         // The phone unlinked this device, or WhatsApp rejected the stored
         // identity. Drop the dead credentials and start pairing again so the
@@ -382,10 +469,17 @@ export async function startBot() {
             console.warn(
               '[StickerBot] Device was unlinked. Clearing stale credentials; a new QR code will be generated.',
             );
-            setTimeout(async () => {
+            authResetTimer = setTimeout(async () => {
+              authResetTimer = null;
+              if (shuttingDown) {
+                authResetInProgress = false;
+                return;
+              }
               try {
-                await resetAuthState();
-                await startBot();
+                await resetAuthState(authDir);
+                if (!shuttingDown) {
+                  await startBot(options);
+                }
               } catch (err) {
                 console.error('[StickerBot] Failed to reset auth state:', err);
               } finally {
@@ -401,7 +495,8 @@ export async function startBot() {
         if (shouldReconnect && !reconnectTimer) {
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
-            startBot().catch((err) => {
+            if (shuttingDown) return;
+            startBot(options).catch((err) => {
               console.error('[StickerBot] Reconnect failed:', err);
             });
           }, 3000);
@@ -441,6 +536,8 @@ export async function startBot() {
     });
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (shuttingDown) return;
+
       if (process.env.DIAG === '1') {
         for (const msg of messages) {
           console.log(
@@ -452,10 +549,83 @@ export async function startBot() {
       }
 
       for (const msg of messages) {
-        await handleMessage(sock, msg);
+        if (shuttingDown) break;
+        const task = handleMessage(sock, msg);
+        pendingMessages.add(task);
+        try {
+          await task;
+        } finally {
+          pendingMessages.delete(task);
+        }
       }
     });
+  })();
+
+  try {
+    await startPromise;
   } finally {
-    startInProgress = false;
+    startPromise = null;
+  }
+}
+
+/**
+ * Gracefully stop the WhatsApp socket, cancel reconnects, and flush pending auth writes.
+ * @param {{ timeoutMs?: number }} [options]
+ */
+export async function stopBot({ timeoutMs = 5000 } = {}) {
+  if (stopPromise) return stopPromise;
+
+  stopPromise = (async () => {
+    const deadline = Date.now() + timeoutMs;
+    shuttingDown = true;
+    botState.qr = null;
+    botState.status = 'stopped';
+
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (authResetTimer) {
+      clearTimeout(authResetTimer);
+      authResetTimer = null;
+    }
+    authResetInProgress = false;
+
+    if (startPromise) {
+      await waitWithTimeout(
+        startPromise.catch(() => {}),
+        Math.max(0, deadline - Date.now()),
+      );
+    }
+
+    if (pendingMessages.size > 0) {
+      await waitWithTimeout(
+        Promise.allSettled([...pendingMessages]),
+        Math.max(0, deadline - Date.now()),
+      );
+    }
+
+    const sock = activeSocket;
+    activeSocket = null;
+    if (sock) {
+      try {
+        sock.end(undefined);
+      } catch (err) {
+        console.warn('[StickerBot] Error closing WhatsApp socket:', err.message);
+      }
+    }
+
+    if (pendingAuthWrites.size > 0) {
+      await waitWithTimeout(
+        Promise.allSettled([...pendingAuthWrites]),
+        Math.max(1000, deadline - Date.now()),
+      );
+    }
+  })();
+
+  try {
+    await stopPromise;
+  } finally {
+    stopPromise = null;
   }
 }

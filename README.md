@@ -169,6 +169,8 @@ The bot reacts to your message with emojis to indicate status:
 
 - **Do I have to scan the QR code every time I start it?**
   No, as long as `auth_info/` is preserved. On a local computer or VPS, it stays saved. On ephemeral hosts (like Render Free), you will need to re-scan if Render redeploys or restarts the container.
+- **How do I clean the auth and scan the QR code again if the session gets stuck?**
+  Stop the bot (`Ctrl + C`), run `npm run clean-auth`, then run `npm start` and scan the new QR code in the terminal or at `http://localhost:3000/qr`. (Your `.env` settings are kept intact.)
 - **How can I keep it running 24/7 completely free without re-scanning?**
   - **An old Android phone** running **Termux** connected to a charger.
   - **A Raspberry Pi / Home Mini PC**.

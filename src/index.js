@@ -1,7 +1,52 @@
+import { readFile, unlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
-import { botState, startBot } from './bot.js';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { botState, startBot, stopBot } from './bot.js';
 
 const PORT = Number(process.env.PORT) || 3000;
+const PROJECT_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+);
+const PID_FILE = path.join(PROJECT_ROOT, '.bot.pid');
+
+async function writePidFile() {
+  await writeFile(PID_FILE, `${process.pid}\n`, 'utf8');
+}
+
+async function removePidFile() {
+  try {
+    const raw = await readFile(PID_FILE, 'utf8');
+    if (raw.trim() !== String(process.pid)) return;
+    await unlink(PID_FILE);
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      console.warn('[StickerBot] Could not remove PID file:', err.message);
+    }
+  }
+}
+
+function closeHttpServer(httpServer, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(forceCloseTimer);
+      resolve();
+    };
+
+    const forceCloseTimer = setTimeout(() => {
+      httpServer.closeAllConnections?.();
+      done();
+    }, timeoutMs);
+    forceCloseTimer.unref?.();
+
+    httpServer.close(() => done());
+    httpServer.closeIdleConnections?.();
+  });
+}
 
 // HTTP server for Render port binding, UptimeRobot pinging, and Web QR display
 const server = http.createServer((req, res) => {
@@ -80,11 +125,69 @@ const server = http.createServer((req, res) => {
   res.end(JSON.stringify({ error: 'Not Found' }));
 });
 
+server.on('error', async (err) => {
+  console.error('[StickerBot] HTTP server error:', err);
+  await removePidFile();
+  process.exit(1);
+});
+
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[StickerBot] HTTP keep-alive server listening on port ${PORT}`);
 });
 
-startBot().catch((err) => {
-  console.error('[StickerBot] Fatal error on startup:', err);
-  process.exit(1);
+let shutdownPromise = null;
+
+async function shutdown(signal, exitCode = 0) {
+  if (shutdownPromise) {
+    console.log(
+      `[StickerBot] Forced exit on second signal (${signal}).`,
+    );
+    await removePidFile();
+    process.exit(exitCode || 1);
+  }
+
+  shutdownPromise = (async () => {
+    console.log(
+      `\n[StickerBot] Received ${signal}. Shutting down gracefully...`,
+    );
+
+    const forceTimer = setTimeout(() => {
+      console.error('[StickerBot] Graceful shutdown timed out; forcing exit.');
+      process.exit(1);
+    }, 8000);
+    forceTimer.unref?.();
+
+    try {
+      await stopBot({ timeoutMs: 5000 });
+      await closeHttpServer(server, 1500);
+    } finally {
+      await removePidFile();
+      clearTimeout(forceTimer);
+    }
+
+    console.log('[StickerBot] Shutdown complete.');
+    process.exit(exitCode);
+  })();
+
+  return shutdownPromise;
+}
+
+process.on('SIGINT', () => {
+  void shutdown('SIGINT', 0);
 });
+process.on('SIGTERM', () => {
+  void shutdown('SIGTERM', 0);
+});
+
+writePidFile()
+  .then(() => {
+    if (shutdownPromise) return;
+    return startBot();
+  })
+  .catch(async (err) => {
+    console.error('[StickerBot] Fatal error on startup:', err);
+    await stopBot({ timeoutMs: 2000 }).catch(() => {});
+    await closeHttpServer(server, 500);
+    await removePidFile();
+    process.exit(1);
+  });
